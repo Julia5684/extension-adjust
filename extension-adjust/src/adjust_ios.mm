@@ -41,6 +41,7 @@ static NSMutableDictionary* Response(NSString* message, NSString* timestamp, NSS
 
 @interface DefoldAdjustPlugin : NSObject<AdjustDelegate>
 @property (atomic, assign) BOOL active;
+@property (atomic, assign) NSUInteger generation;
 @property (nonatomic, assign) BOOL initialized;
 - (void)emit:(NSString*)name data:(NSDictionary*)data;
 - (void)execute:(NSString*)command payload:(NSDictionary*)payload;
@@ -49,7 +50,7 @@ static NSMutableDictionary* Response(NSString* message, NSString* timestamp, NSS
 @implementation DefoldAdjustPlugin
 - (void)emit:(NSString*)name data:(NSDictionary*)data
 {
-    if (!self.active) return;
+    if (!self.active && ![name isEqualToString:@"initialized"] && ![name isEqualToString:@"initialization_failed"]) return;
     NSError* error = nil;
     NSData* json = [NSJSONSerialization dataWithJSONObject:data options:0 error:&error];
     if (!json) { dmLogError("Adjust callback encoding failed: %s", error.localizedDescription.UTF8String); return; }
@@ -123,7 +124,7 @@ static NSMutableDictionary* Response(NSString* message, NSString* timestamp, NSS
     [Adjust trackEvent:event];
 }
 
-- (void)trackAdRevenue:(NSDictionary*)p
+- (void)trackAdRevenue:(NSDictionary*)p receipt:(NSString*)receipt
 {
     ADJAdRevenue* ad = [[ADJAdRevenue alloc] initWithSource:p[@"source"]];
     [ad setRevenue:[p[@"revenue"] doubleValue] currency:p[@"currency"]];
@@ -134,13 +135,26 @@ static NSMutableDictionary* Response(NSString* message, NSString* timestamp, NSS
     for (NSString* key in p[@"callback_parameters"]) [ad addCallbackParameter:key value:p[@"callback_parameters"][key]];
     for (NSString* key in p[@"partner_parameters"]) [ad addPartnerParameter:key value:p[@"partner_parameters"][key]];
     if (!ad || ![ad isValid]) [NSException raise:@"Adjust" format:@"Invalid ad revenue"];
-    [Adjust trackAdRevenue:ad];
+    if (receipt && !dmAdjust::RevenueTransition(receipt.UTF8String, "calling")) return;
+    @try {
+        [Adjust trackAdRevenue:ad];
+    } @catch (NSException* exception) {
+        if (!receipt) @throw;
+        dmAdjust::RevenueTransition(receipt.UTF8String, "unknown");
+        return;
+    }
+    if (receipt) dmAdjust::RevenueTransition(receipt.UTF8String, "completed");
 }
 
 - (void)execute:(NSString*)command payload:(NSDictionary*)p
 {
-    if (!self.active) return;
+    BOOL tracked = [command hasPrefix:@"revenue:"];
+    if ((!self.active && ![command isEqualToString:@"initialize"]) || (tracked && !self.initialized)) {
+        if (tracked) dmAdjust::RevenueTransition(command.UTF8String, "retry");
+        return;
+    }
     @try {
+        if (tracked) { [self trackAdRevenue:p receipt:command]; return; }
         if ([command isEqualToString:@"initialize"]) { [self initializeSdk:p]; return; }
         if ([command isEqualToString:@"request_tracking_authorization"]) {
             NSString* usage = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSUserTrackingUsageDescription"];
@@ -157,7 +171,7 @@ static NSMutableDictionary* Response(NSString* message, NSString* timestamp, NSS
         }
         if (!self.initialized) [NSException raise:@"Adjust" format:@"SDK is not initialized"];
         if ([command isEqualToString:@"track_event"]) [self trackEvent:p];
-        else if ([command isEqualToString:@"track_ad_revenue"]) [self trackAdRevenue:p];
+        else if ([command isEqualToString:@"track_ad_revenue"]) [self trackAdRevenue:p receipt:nil];
         else if ([command isEqualToString:@"get_adid"]) {
             [Adjust adidWithCompletionHandler:^(NSString* adid) {
                 [self emit:@"adid" data:adid ? @{@"adid":adid} : @{}];
@@ -174,6 +188,7 @@ static NSMutableDictionary* Response(NSString* message, NSString* timestamp, NSS
             for (NSString* key in p[@"parameters"]) [Adjust addGlobalPartnerParameter:p[@"parameters"][key] forKey:key];
         } else [NSException raise:@"Adjust" format:@"Unknown command: %@", command];
     } @catch (NSException* exception) {
+        if (tracked) { dmAdjust::RevenueTransition(command.UTF8String, "invalid"); return; }
         [self emit:[command isEqualToString:@"initialize"] ? @"initialization_failed" : @"error"
             data:@{@"operation":command, @"message":exception.reason ?: @"Unknown native error"}];
     }
@@ -185,15 +200,24 @@ static DefoldAdjustPlugin* g_Plugin;
 
 bool PlatformCreate()
 {
-    g_Plugin = [DefoldAdjustPlugin new];
+    // Keep the process delegate and its initialized flag across Lua contexts.
+    if (!g_Plugin) g_Plugin = [DefoldAdjustPlugin new];
     g_Plugin.active = YES;
     return g_Plugin != nil;
 }
 
-void PlatformDestroy()
+void PlatformDestroy(bool clearParameters)
 {
     g_Plugin.active = NO;
-    g_Plugin = nil;
+    g_Plugin.generation += 1;
+    if (clearParameters) {
+        // Keep cleanup behind any accepted init and ahead of the next sync.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!g_Plugin.initialized) return;
+            @try { [Adjust removeGlobalCallbackParameters]; }
+            @catch (NSException* error) { dmLogError("Adjust parameter cleanup failed: %s", error.name.UTF8String); }
+        });
+    }
 }
 
 bool PlatformExecute(const char* command, const char* json)
@@ -201,12 +225,24 @@ bool PlatformExecute(const char* command, const char* json)
     if (!g_Plugin) return false;
     NSString* name = [NSString stringWithUTF8String:command];
     NSString* text = [NSString stringWithUTF8String:json];
-    if (!name || !text) return false;
-    NSError* error = nil;
-    id payload = [NSJSONSerialization JSONObjectWithData:[text dataUsingEncoding:NSUTF8StringEncoding] options:0 error:&error];
-    if (![payload isKindOfClass:[NSDictionary class]]) return false;
+    if (!name) return false;
+    NSData* data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    id payload = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (![payload isKindOfClass:[NSDictionary class]]) {
+        // Invalid input is terminal. Do not turn it into a retryable UI dispatch failure.
+        if ([name hasPrefix:@"revenue:"]) RevenueTransition(command, "invalid");
+        return false;
+    }
     DefoldAdjustPlugin* plugin = g_Plugin;
-    dispatch_async(dispatch_get_main_queue(), ^{ [plugin execute:name payload:payload]; });
+    NSUInteger generation = plugin.generation;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (generation != plugin.generation && ![name isEqualToString:@"initialize"]) {
+            // Consume the cancelled platform task's byte budget.
+            if ([name hasPrefix:@"revenue:"]) RevenueTransition(name.UTF8String, "retry");
+            return;
+        }
+        [plugin execute:name payload:payload];
+    });
     return true;
 }
 }

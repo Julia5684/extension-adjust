@@ -12,13 +12,19 @@ import java.util.Locale;
 public final class AdjustPlugin {
     private final Activity activity;
     private volatile boolean active = true;
-    private boolean initialized;
+    // The Adjust singleton and its listeners survive Activity replacement.
+    private static volatile boolean initialized;
 
     public AdjustPlugin(Activity activity) { this.activity = activity; }
     private static native void nativeOnEvent(String event, byte[] json);
 
     private void emit(String name, JSONObject data) {
-        if (active) nativeOnEvent(name, data.toString().getBytes(StandardCharsets.UTF_8));
+        if (active) emitSdk(name, data);
+    }
+
+    // No listener retained by Adjust may capture the old Activity.
+    private static void emitSdk(String name, JSONObject data) {
+        nativeOnEvent(name, data.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     private static JSONObject object(Object... pairs) {
@@ -55,17 +61,17 @@ public final class AdjustPlugin {
         if (!p.optBoolean("google_ad_id_reading", true)) config.disableGoogleAdIdReading();
         if (p.optBoolean("cost_data_in_attribution", false)) config.enableCostDataInAttribution();
         if (p.has("event_deduplication_ids_max_size")) config.setEventDeduplicationIdsMaxSize(p.getInt("event_deduplication_ids_max_size"));
-        config.setOnAttributionChangedListener(a -> emit("attribution_changed", attribution(a)));
-        config.setOnEventTrackingSucceededListener(e -> emit("event_success", object(
+        config.setOnAttributionChangedListener(a -> emitSdk("attribution_changed", attribution(a)));
+        config.setOnEventTrackingSucceededListener(e -> emitSdk("event_success", object(
             "adid", e.adid, "message", e.message, "timestamp", e.timestamp,
             "event_token", e.eventToken, "callback_id", e.callbackId, "json_response", e.jsonResponse)));
-        config.setOnEventTrackingFailedListener(e -> emit("event_failure", object(
+        config.setOnEventTrackingFailedListener(e -> emitSdk("event_failure", object(
             "adid", e.adid, "message", e.message, "timestamp", e.timestamp,
             "event_token", e.eventToken, "callback_id", e.callbackId,
             "will_retry", e.willRetry, "json_response", e.jsonResponse)));
-        config.setOnSessionTrackingSucceededListener(e -> emit("session_success", object(
+        config.setOnSessionTrackingSucceededListener(e -> emitSdk("session_success", object(
             "adid", e.adid, "message", e.message, "timestamp", e.timestamp, "json_response", e.jsonResponse)));
-        config.setOnSessionTrackingFailedListener(e -> emit("session_failure", object(
+        config.setOnSessionTrackingFailedListener(e -> emitSdk("session_failure", object(
             "adid", e.adid, "message", e.message, "timestamp", e.timestamp,
             "will_retry", e.willRetry, "json_response", e.jsonResponse)));
         // Global values must be queued before init so the first session includes them.
@@ -74,7 +80,7 @@ public final class AdjustPlugin {
         Adjust.initSdk(config);
         // SDK 5.8.0's SystemLifecycleContentProvider handles Activity resume/pause.
         initialized = true;
-        emit("initialized", object("platform", "android", "sdk_version", "5.8.0"));
+        emitSdk("initialized", object("platform", "android", "sdk_version", "5.8.0"));
     }
 
     private void trackEvent(JSONObject p) throws JSONException {
@@ -91,7 +97,9 @@ public final class AdjustPlugin {
         Adjust.trackEvent(event);
     }
 
-    private void trackAdRevenue(JSONObject p) throws JSONException {
+    private static native boolean nativeRevenueTransition(String command, String state);
+
+    private void trackAdRevenue(JSONObject p, String receipt) throws JSONException {
         AdjustAdRevenue ad = new AdjustAdRevenue(p.getString("source"));
         ad.setRevenue(p.getDouble("revenue"), p.getString("currency"));
         if (p.has("network")) ad.setAdRevenueNetwork(p.getString("network"));
@@ -101,19 +109,33 @@ public final class AdjustPlugin {
         parameters(p.optJSONObject("callback_parameters"), ad::addCallbackParameter);
         parameters(p.optJSONObject("partner_parameters"), ad::addPartnerParameter);
         if (!ad.isValid()) throw new IllegalArgumentException("Invalid ad revenue");
-        Adjust.trackAdRevenue(ad);
+        if (receipt != null && !nativeRevenueTransition(receipt, "calling")) return;
+        try {
+            Adjust.trackAdRevenue(ad);
+        } catch (RuntimeException error) {
+            if (receipt == null) throw error;
+            nativeRevenueTransition(receipt, "unknown");
+            return;
+        }
+        if (receipt != null) nativeRevenueTransition(receipt, "completed");
     }
 
     public void execute(final String command, final byte[] bytes) {
         activity.runOnUiThread(() -> {
-            if (!active) return;
+            boolean tracked = command.startsWith("revenue:");
+            // An accepted init belongs to the process even during a context change.
+            if ((!active && !command.equals("initialize")) || (tracked && !initialized)) {
+                if (tracked) nativeRevenueTransition(command, "retry");
+                return;
+            }
             try {
                 JSONObject p = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
                 if (command.equals("initialize")) { initialize(p); return; }
                 if (!initialized) throw new IllegalStateException("SDK is not initialized");
+                if (tracked) { trackAdRevenue(p, command); return; }
                 switch (command) {
                     case "track_event": trackEvent(p); break;
-                    case "track_ad_revenue": trackAdRevenue(p); break;
+                    case "track_ad_revenue": trackAdRevenue(p, null); break;
                     case "get_adid": Adjust.getAdid(adid -> emit("adid", object("adid", adid))); break;
                     case "get_attribution": Adjust.getAttribution(a -> emit("attribution", attribution(a))); break;
                     case "set_global_callback_parameters":
@@ -127,12 +149,22 @@ public final class AdjustPlugin {
                     default: throw new IllegalArgumentException("Unknown command: " + command);
                 }
             } catch (Exception e) {
+                if (tracked) { nativeRevenueTransition(command, "invalid"); return; }
                 Log.e("Adjust", "Command failed: " + command, e);
-                emit(command.equals("initialize") ? "initialization_failed" : "error",
-                    object("operation", command, "message", e.getMessage()));
+                JSONObject error = object("operation", command, "message", e.getMessage());
+                if (command.equals("initialize")) emitSdk("initialization_failed", error);
+                else emit("error", error);
             }
         });
     }
 
-    public void destroy() { active = false; }
+    public void destroy(boolean clearParameters) {
+        active = false;
+        // Run after any accepted initialize, before the next owner's sync.
+        if (clearParameters) activity.runOnUiThread(() -> {
+            if (!initialized) return;
+            try { Adjust.removeGlobalCallbackParameters(); }
+            catch (RuntimeException error) { Log.e("Adjust", "Parameter cleanup failed", error); }
+        });
+    }
 }

@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: sudo apt-get update && sudo apt-get install -y lua5.1
       - run: lua5.1 tests/test.lua
+      - name: Check native revenue receipt state machine
+        run: g++ -std=c++11 -Wall -Wextra -Werror tests/revenue_test.cpp -o "$RUNNER_TEMP/revenue_test" && "$RUNNER_TEMP/revenue_test"
   native:
     # Explicit manual trigger: this uploads extension sources to build.defold.com.
     if: github.event_name == 'workflow_dispatch'

@@ -30,7 +30,7 @@ bool PlatformCreate()
     if (!Check(env) || !ctor) { env->DeleteLocalRef(cls); return false; }
     g_Execute = env->GetMethodID(cls, "execute", "(Ljava/lang/String;[B)V");
     if (!Check(env) || !g_Execute) { env->DeleteLocalRef(cls); return false; }
-    g_Destroy = env->GetMethodID(cls, "destroy", "()V");
+    g_Destroy = env->GetMethodID(cls, "destroy", "(Z)V");
     if (!Check(env) || !g_Destroy) { env->DeleteLocalRef(cls); return false; }
     jobject local = env->NewObject(cls, ctor, thread.GetActivity()->clazz);
     bool ok = Check(env) && local;
@@ -43,13 +43,13 @@ bool PlatformCreate()
     return ok;
 }
 
-void PlatformDestroy()
+void PlatformDestroy(bool clearParameters)
 {
     if (!g_Plugin) return;
     dmAndroid::ThreadAttacher thread;
     JNIEnv* env = thread.GetEnv();
     if (!env) return;
-    env->CallVoidMethod(g_Plugin, g_Destroy);
+    env->CallVoidMethod(g_Plugin, g_Destroy, clearParameters ? JNI_TRUE : JNI_FALSE);
     Check(env);
     env->DeleteGlobalRef(g_Plugin);
     g_Plugin = 0;
@@ -74,6 +74,18 @@ bool PlatformExecute(const char* command, const char* json)
     env->DeleteLocalRef(name);
     return ok;
 }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_defold_adjust_AdjustPlugin_nativeRevenueTransition(
+    JNIEnv* env, jclass, jstring command, jstring state)
+{
+    const char* key = env->GetStringUTFChars(command, 0);
+    if (!key) return JNI_FALSE;
+    const char* next = env->GetStringUTFChars(state, 0);
+    bool changed = next && dmAdjust::RevenueTransition(key, next);
+    if (next) env->ReleaseStringUTFChars(state, next);
+    env->ReleaseStringUTFChars(command, key);
+    return changed ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_defold_adjust_AdjustPlugin_nativeOnEvent(
